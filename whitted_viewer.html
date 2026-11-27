@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Whitted Raytracer</title>
+  <script src="https://cdn.jsdelivr.net/npm/htmx.org@2.0.4/dist/htmx.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      background: #1a1a1a;
+      color: #d4d4d4;
+      display: grid;
+      grid-template-columns: 270px 1fr;
+      height: 100vh;
+      overflow: hidden;
+    }
+    aside {
+      background: #222;
+      border-right: 1px solid #383838;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      overflow-y: auto;
+    }
+    h1 {
+      font-size: 14px;
+      font-weight: 700;
+      margin: 0 0 4px 0;
+      padding-bottom: 6px;
+      border-bottom: 1px solid #383838;
+    }
+    fieldset {
+      border: 1px solid #383838;
+      margin: 0;
+      padding: 8px 10px;
+    }
+    legend {
+      padding: 0 4px;
+      color: #a3a3a3;
+      font-size: 12px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    td {
+      padding: 3px 0;
+      border-bottom: 1px solid #2c2c2c;
+    }
+    td:first-child { color: #8c8c8c; }
+    td:last-child { text-align: right; color: #f0f0f0; }
+    tr:last-child td { border-bottom: none; }
+    button, select, input[type="file"] {
+      width: 100%;
+      font: inherit;
+      background: #2d2d2d;
+      color: #e5e5e5;
+      border: 1px solid #4a4a4a;
+      padding: 5px 8px;
+      cursor: pointer;
+    }
+    button:hover { background: #383838; }
+    .radio-row {
+      display: flex;
+      gap: 14px;
+      align-items: center;
+    }
+    .radio-row label {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+    }
+    #import-msg {
+      display: block;
+      margin-top: 6px;
+      font-size: 11px;
+      color: #a3a3a3;
+    }
+    #model-library {
+      max-height: 110px;
+      overflow-y: auto;
+      border: 1px solid #383838;
+      background: #1a1a1a;
+    }
+    .lib-item {
+      text-align: left;
+      border: none;
+      border-bottom: 1px solid #2c2c2c;
+      background: transparent;
+      padding: 4px 8px;
+      font-size: 12px;
+    }
+    .lib-item:last-child { border-bottom: none; }
+    .lib-empty { padding: 6px 8px; color: #7a7a7a; font-size: 12px; }
+    main {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #111;
+      padding: 12px;
+    }
+    canvas {
+      width: 100%;
+      height: 100%;
+      max-width: 1200px;
+      max-height: 675px;
+      object-fit: contain;
+      border: 1px solid #333;
+      background: #000;
+      cursor: grab;
+    }
+    canvas:active { cursor: grabbing; }
+  </style>
+</head>
+<body>
+  <aside>
+    <h1>Whitted CPU Raytracer</h1>
+
+    <fieldset>
+      <legend>Status</legend>
+      <table id="stats-panel" hx-get="/api/stats" hx-trigger="load">
+        <tr><td>Loading</td><td>...</td></tr>
+      </table>
+    </fieldset>
+
+    <fieldset>
+      <legend>Camera</legend>
+      <button id="reset-cam-btn" type="button"
+        hx-post="/api/camera/reset"
+        hx-target="#stats-panel"
+        hx-swap="outerHTML">Reset Camera</button>
+    </fieldset>
+
+    <fieldset>
+      <legend>Bounces</legend>
+      <form class="radio-row" hx-post="/api/bounces" hx-trigger="change" hx-target="#stats-panel" hx-swap="outerHTML">
+        <label><input type="radio" name="bounces" value="0" /> 0</label>
+        <label><input type="radio" name="bounces" value="1" /> 1</label>
+        <label><input type="radio" name="bounces" value="2" checked /> 2</label>
+      </form>
+    </fieldset>
+
+    <fieldset>
+      <legend>Material</legend>
+      <form hx-post="/api/material" hx-trigger="change" hx-target="#stats-panel" hx-swap="outerHTML">
+        <select name="mat_index">
+          <option value="0">0: Plastic</option>
+          <option value="1" selected>1: Mirror</option>
+          <option value="2">2: Gold</option>
+        </select>
+      </form>
+    </fieldset>
+
+    <fieldset>
+      <legend>Import (.glb / .gltf)</legend>
+      <input id="model-file" type="file" accept=".glb,.gltf,.bin" multiple />
+      <span id="import-msg">Select .glb, embedded .gltf, or .gltf + .bin</span>
+    </fieldset>
+
+    <fieldset>
+      <legend>Library</legend>
+      <div id="model-library" hx-get="/api/library" hx-trigger="load">Loading...</div>
+    </fieldset>
+  </aside>
+
+  <main>
+    <canvas id="screen" width="480" height="270"></canvas>
+  </main>
+
+  <script>
+    const COMPUTE_BASE = "";
+    const STORAGE_BASE = "";
+    const canvas = document.getElementById("screen");
+    const ctx = canvas.getContext("2d");
+    let imgData = ctx.createImageData(canvas.width, canvas.height);
+    let fetching = false;
+    let camYaw = 0.45, camPitch = 0.30, camDist = 5.2;
+
+    // Routes htmx requests to hosted storage or local compute.
+    document.body.addEventListener("htmx:configRequest", (e) => {
+      const p = e.detail.path;
+      if (p.startsWith("/api/library")) e.detail.path = STORAGE_BASE + p;
+      else if (p.startsWith("/api/")) e.detail.path = COMPUTE_BASE + p;
+    });
+
+    // Copies the binary RGBA pixel buffer from the server onto the canvas.
+    async function drawLatestFrame() {
+      if (fetching) return;
+      fetching = true;
+      try {
+        const res = await fetch(COMPUTE_BASE + "/api/frame.bin", { cache: "no-store" });
+        const buf = await res.arrayBuffer();
+        const hdr = new Int32Array(buf, 0, 3);
+        const w = hdr[0], h = hdr[1];
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w; canvas.height = h;
+          imgData = ctx.createImageData(w, h);
+        }
+        imgData.data.set(new Uint8ClampedArray(buf, 12));
+        ctx.putImageData(imgData, 0, 0);
+      } finally {
+        fetching = false;
+      }
+    }
+
+    document.body.addEventListener("frameReady", drawLatestFrame);
+    drawLatestFrame();
+
+    let camPending = false;
+    // Sends the current camera angles and distance to the server.
+    async function sendCamera() {
+      if (camPending) return;
+      camPending = true;
+      try {
+        await fetch(COMPUTE_BASE + "/api/camera", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: `yaw=${camYaw}&pitch=${camPitch}&dist=${camDist}`,
+        });
+        drawLatestFrame();
+      } finally {
+        camPending = false;
+      }
+    }
+
+    let dragging = false, lastX = 0, lastY = 0;
+    canvas.addEventListener("mousedown", (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
+    window.addEventListener("mouseup", () => { dragging = false; });
+    window.addEventListener("mousemove", (e) => {
+      if (!dragging) return;
+      camYaw -= (e.clientX - lastX) * 0.01;
+      camPitch = Math.max(0.04, Math.min(1.45, camPitch + (e.clientY - lastY) * 0.008));
+      lastX = e.clientX; lastY = e.clientY;
+      sendCamera();
+    });
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      camDist = Math.max(2.0, Math.min(14.0, camDist + e.deltaY * 0.004));
+      sendCamera();
+    }, { passive: false });
+
+    document.getElementById("reset-cam-btn").addEventListener("click", () => {
+      camYaw = 0.45; camPitch = 0.30; camDist = 5.2;
+    });
+
+    // Reads vertex positions and optional indices from a glTF buffer.
+    // Packs each triangle as nine consecutive floats.
+    function extractGltfTriangles(json, binBuf) {
+      const dv = new DataView(binBuf);
+      const readAcc = (accIdx) => {
+        const acc = json.accessors[accIdx];
+        const bv = json.bufferViews[acc.bufferView];
+        return { off: (bv.byteOffset || 0) + (acc.byteOffset || 0), stride: bv.byteStride || 0, count: acc.count, comp: acc.componentType };
+      };
+      const out = [];
+      for (const prim of json.meshes[0].primitives) {
+        const pos = readAcc(prim.attributes.POSITION);
+        const pStride = pos.stride || 12;
+        const getP = (i) => {
+          const o = pos.off + i * pStride;
+          return [dv.getFloat32(o, true), dv.getFloat32(o + 4, true), dv.getFloat32(o + 8, true)];
+        };
+        if (prim.indices !== undefined) {
+          const idx = readAcc(prim.indices);
+          for (let i = 0; i + 2 < idx.count; i += 3) {
+            for (let k = 0; k < 3; k++) {
+              const o = idx.off + (i + k) * (idx.comp === 5125 ? 4 : idx.comp === 5123 ? 2 : 1);
+              const vi = idx.comp === 5125 ? dv.getUint32(o, true) : idx.comp === 5123 ? dv.getUint16(o, true) : dv.getUint8(o);
+              out.push(...getP(vi));
+            }
+          }
+        } else {
+          for (let i = 0; i + 2 < pos.count; i += 3) {
+            out.push(...getP(i), ...getP(i + 1), ...getP(i + 2));
+          }
+        }
+      }
+      return new Float32Array(out);
+    }
+
+    // Loads a stored model from hosted storage into the local compute engine.
+    async function loadLibraryModel(name) {
+      const msg = document.getElementById("import-msg");
+      const getRes = await fetch(STORAGE_BASE + "/api/library/get?name=" + encodeURIComponent(name));
+      if (!getRes.ok) { msg.textContent = "Library load failed"; return; }
+      const buf = await getRes.arrayBuffer();
+      const impRes = await fetch(COMPUTE_BASE + "/api/import?name=" + encodeURIComponent(name), { method: "POST", body: buf });
+      if (impRes.ok) {
+        document.getElementById("stats-panel").outerHTML = await impRes.text();
+        msg.textContent = `Loaded ${name}`;
+        drawLatestFrame();
+      }
+    }
+
+    document.getElementById("model-file").addEventListener("change", async (e) => {
+      const files = Array.from(e.target.files || []);
+      if (!files.length) return;
+      const msg = document.getElementById("import-msg");
+      let json = null, binBuf = null, modelName = "";
+
+      const glb = files.find((f) => f.name.toLowerCase().endsWith(".glb"));
+      const gltf = files.find((f) => f.name.toLowerCase().endsWith(".gltf"));
+      if (glb) {
+        modelName = glb.name;
+        const ab = await glb.arrayBuffer();
+        const dv = new DataView(ab);
+        const jLen = dv.getUint32(12, true);
+        json = JSON.parse(new TextDecoder().decode(new Uint8Array(ab, 20, jLen)));
+        const bOff = 20 + jLen;
+        const bLen = dv.getUint32(bOff, true);
+        binBuf = ab.slice(bOff + 8, bOff + 8 + bLen);
+      } else if (gltf) {
+        modelName = gltf.name;
+        json = JSON.parse(await gltf.text());
+        const uri = json.buffers?.[0]?.uri || "";
+        if (uri.includes("base64,")) {
+          const b64 = uri.split("base64,")[1];
+          const raw = atob(b64);
+          const u8 = new Uint8Array(raw.length);
+          for (let i = 0; i < raw.length; i++) u8[i] = raw.charCodeAt(i);
+          binBuf = u8.buffer;
+        } else {
+          const binName = uri.split("/").pop();
+          const binFile = files.find((f) => f.name === binName || f.name.toLowerCase().endsWith(".bin"));
+          if (!binFile) { msg.textContent = `Missing ${binName || ".bin"} (select both files)`; return; }
+          binBuf = await binFile.arrayBuffer();
+        }
+      } else {
+        msg.textContent = "Unsupported file"; return;
+      }
+
+      const tris = extractGltfTriangles(json, binBuf);
+      const saveRes = await fetch(STORAGE_BASE + "/api/library/save?name=" + encodeURIComponent(modelName), { method: "POST", body: tris.buffer });
+      if (saveRes.ok) document.getElementById("model-library").innerHTML = await saveRes.text();
+      const res = await fetch(COMPUTE_BASE + "/api/import?name=" + encodeURIComponent(modelName), { method: "POST", body: tris.buffer });
+      if (res.ok) {
+        document.getElementById("stats-panel").outerHTML = await res.text();
+        msg.textContent = `Loaded ${modelName} (${tris.length / 9} tris)`;
+        drawLatestFrame();
+      } else {
+        msg.textContent = "Import failed";
+      }
+    });
+  </script>
+</body>
+</html>
