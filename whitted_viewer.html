@@ -174,8 +174,9 @@
   </main>
 
   <script>
-    const COMPUTE_BASE = "";
+    const COMPUTE_BASE = window.location.port === "8766" ? "" : "http://127.0.0.1:8766";
     const STORAGE_BASE = "";
+    htmx.config.selfRequestsOnly = false;
     const canvas = document.getElementById("screen");
     const ctx = canvas.getContext("2d");
     let imgData = ctx.createImageData(canvas.width, canvas.height);
