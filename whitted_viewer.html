@@ -55,16 +55,45 @@
     td:first-child { color: #8c8c8c; }
     td:last-child { text-align: right; color: #f0f0f0; }
     tr:last-child td { border-bottom: none; }
-    button, select, input[type="file"] {
+    button, select, input[type="file"], input[type="text"], input[type="password"] {
       width: 100%;
       font: inherit;
       background: #2d2d2d;
       color: #e5e5e5;
       border: 1px solid #4a4a4a;
       padding: 5px 8px;
-      cursor: pointer;
     }
+    button, select, input[type="file"] { cursor: pointer; }
+    input[type="text"], input[type="password"] { background: #1a1a1a; }
     button:hover { background: #383838; }
+    #login-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.72);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+    }
+    #login-box {
+      width: 270px;
+      background: #222;
+      border: 1px solid #383838;
+      padding: 10px 12px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .auth-btns {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    #auth-err {
+      font-size: 11px;
+      color: #e06c75;
+      min-height: 14px;
+    }
     .radio-row {
       display: flex;
       gap: 14px;
@@ -124,7 +153,7 @@
 
     <fieldset>
       <legend>Status</legend>
-      <table id="stats-panel" hx-get="/api/stats" hx-trigger="load">
+      <table id="stats-panel" hx-get="/api/stats" hx-trigger="loadAuth from:body">
         <tr><td>Loading</td><td>...</td></tr>
       </table>
     </fieldset>
@@ -165,16 +194,35 @@
 
     <fieldset>
       <legend>Library</legend>
-      <div id="model-library" hx-get="/api/library" hx-trigger="load">Loading...</div>
+      <div id="model-library" hx-get="/api/library" hx-trigger="loadAuth from:body">Loading...</div>
+    </fieldset>
+
+    <fieldset id="account-box">
+      <legend>Account</legend>
+      <div id="account-user" style="margin-bottom:6px;color:#a3a3a3;font-size:12px;">Not signed in</div>
+      <button id="logout-btn" type="button">Logout</button>
     </fieldset>
   </aside>
+
+  <div id="login-overlay">
+    <fieldset id="login-box">
+      <legend>Login</legend>
+      <input id="auth-user" type="text" placeholder="Username" autocomplete="username" />
+      <input id="auth-pass" type="password" placeholder="Password" autocomplete="current-password" />
+      <div id="auth-err"></div>
+      <div class="auth-btns">
+        <button id="login-btn" type="button">Login</button>
+        <button id="register-btn" type="button">Register</button>
+      </div>
+    </fieldset>
+  </div>
 
   <main>
     <canvas id="screen" width="480" height="270"></canvas>
   </main>
 
   <script>
-    const COMPUTE_BASE = window.location.port === "8766" ? "" : "http://127.0.0.1:8766";
+    const COMPUTE_BASE = "";
     const STORAGE_BASE = "";
     htmx.config.selfRequestsOnly = false;
     const canvas = document.getElementById("screen");
@@ -183,6 +231,61 @@
     let fetching = false;
     let camYaw = 0.45, camPitch = 0.30, camDist = 5.2;
 
+    function setAuthUI(user) {
+      const overlay = document.getElementById("login-overlay");
+      const label = document.getElementById("account-user");
+      if (user) {
+        overlay.style.display = "none";
+        label.textContent = "User: " + user;
+        document.body.dispatchEvent(new CustomEvent("loadAuth"));
+        drawLatestFrame();
+      } else {
+        overlay.style.display = "flex";
+        label.textContent = "Not signed in";
+        document.getElementById("model-library").innerHTML = "<div class='lib-empty'>Sign in to view</div>";
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
+    }
+
+    async function submitAuth(endpoint) {
+      const err = document.getElementById("auth-err");
+      err.textContent = "";
+      const username = document.getElementById("auth-user").value.trim();
+      const password = document.getElementById("auth-pass").value;
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        err.textContent = data.error || "Auth failed";
+        return;
+      }
+      document.getElementById("auth-pass").value = "";
+      setAuthUI(data.user);
+    }
+
+    document.getElementById("login-btn").addEventListener("click", () => submitAuth("/api/login"));
+    document.getElementById("register-btn").addEventListener("click", () => submitAuth("/api/register"));
+    document.getElementById("auth-pass").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") submitAuth("/api/login");
+    });
+    document.getElementById("logout-btn").addEventListener("click", async () => {
+      await fetch("/api/logout", { method: "POST" });
+      setAuthUI(null);
+    });
+
+    (async () => {
+      const res = await fetch("/api/me", { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        setAuthUI(data.user);
+      } else {
+        setAuthUI(null);
+      }
+    })();
+
     // Routes htmx requests to hosted storage or local compute.
     document.body.addEventListener("htmx:configRequest", (e) => {
       const p = e.detail.path;
@@ -190,41 +293,48 @@
       else if (p.startsWith("/api/")) e.detail.path = COMPUTE_BASE + p;
     });
 
+    function drawFrameBuffer(buf) {
+      if (buf.byteLength < 12) return;
+      const hdr = new Int32Array(buf, 0, 3);
+      const w = hdr[0], h = hdr[1];
+      if (w <= 0 || h <= 0) return;
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w; canvas.height = h;
+        imgData = ctx.createImageData(w, h);
+      }
+      imgData.data.set(new Uint8ClampedArray(buf, 12));
+      ctx.putImageData(imgData, 0, 0);
+    }
+
     // Copies the binary RGBA pixel buffer from the server onto the canvas.
     async function drawLatestFrame() {
       if (fetching) return;
       fetching = true;
       try {
         const res = await fetch(COMPUTE_BASE + "/api/frame.bin", { cache: "no-store" });
-        const buf = await res.arrayBuffer();
-        const hdr = new Int32Array(buf, 0, 3);
-        const w = hdr[0], h = hdr[1];
-        if (canvas.width !== w || canvas.height !== h) {
-          canvas.width = w; canvas.height = h;
-          imgData = ctx.createImageData(w, h);
-        }
-        imgData.data.set(new Uint8ClampedArray(buf, 12));
-        ctx.putImageData(imgData, 0, 0);
+        if (res.ok) drawFrameBuffer(await res.arrayBuffer());
       } finally {
         fetching = false;
       }
     }
 
     document.body.addEventListener("frameReady", drawLatestFrame);
-    drawLatestFrame();
 
-    let camPending = false;
-    // Sends the current camera angles and distance to the server.
+    let camPending = false, camDirty = false;
+    // Sends the current camera angles and distance to the server and draws the returned frame.
     async function sendCamera() {
-      if (camPending) return;
+      if (camPending) { camDirty = true; return; }
       camPending = true;
       try {
-        await fetch(COMPUTE_BASE + "/api/camera", {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: `yaw=${camYaw}&pitch=${camPitch}&dist=${camDist}`,
-        });
-        drawLatestFrame();
+        do {
+          camDirty = false;
+          const res = await fetch(COMPUTE_BASE + "/api/camera?frame=1", {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: `yaw=${camYaw}&pitch=${camPitch}&dist=${camDist}`,
+          });
+          if (res.ok) drawFrameBuffer(await res.arrayBuffer());
+        } while (camDirty);
       } finally {
         camPending = false;
       }
